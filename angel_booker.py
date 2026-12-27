@@ -246,7 +246,9 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description='Wartet auf eine Engelsystem-Schicht und meldet dich an.')
-    p.add_argument('--shift', type=int, required=True)
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument('--shift', type=int)
+    target.add_argument('--shift-url', help='Vollständige URL der Schichtseite; bestimmt Instanz und Schicht-ID')
     p.add_argument('--url', default=os.environ.get('ANGEL_URL', 'https://engel.events.ccc.de/'), help='Instanz-URL (oder ANGEL_URL; Standard: https://engel.events.ccc.de/)')
     p.add_argument('--user', default=os.environ.get('ANGEL_USER'))
     p.add_argument('--cookies', default='cookies', help='Cookie-Datei zum Laden und Speichern (Standard: cookies)')
@@ -254,6 +256,18 @@ def main():
     p.add_argument('--api-key', default=os.environ.get('ANGEL_API_KEY'), help='Optional; bevorzugt ANGEL_API_KEY verwenden')
     p.add_argument('--timezone', default='Europe/Berlin', help='Zeitzone der Instanz (Standard: Europe/Berlin)')
     args = p.parse_args()
+    if args.shift_url:
+        parsed = urlsplit(args.shift_url)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        ids = query.get('shift_id', [])
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username
+                or parsed.password or parsed.fragment
+                or not parsed.path.rstrip('/').endswith('/shifts')
+                or query.get('action') != ['view'] or len(ids) != 1
+                or not re.fullmatch(r'[0-9]+', ids[0])):
+            p.error('--shift-url muss eine HTTPS-Schicht-URL mit action=view und shift_id sein')
+        args.shift = int(ids[0])
+        args.url = parsed._replace(path=parsed.path.rstrip('/')[:-len('shifts')], query='', fragment='').geturl()
     if not args.url or urlsplit(args.url).scheme != 'https' or not urlsplit(args.url).hostname:
         p.error('--url bzw. ANGEL_URL muss eine HTTPS-URL sein')
     if urlsplit(args.url).username or urlsplit(args.url).password or urlsplit(args.url).query or urlsplit(args.url).fragment:

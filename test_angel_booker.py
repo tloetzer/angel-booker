@@ -69,6 +69,32 @@ class Tests(unittest.TestCase):
         self.assertEqual(events[1], 160)
         self.assertEqual(events[2]['_token'], 'secret')
 
+    def test_shift_url_cli(self):
+        import sys
+        for url, base in [
+            ('https://engel.events.ccc.de/shifts?action=view&shift_id=6443', 'https://engel.events.ccc.de/'),
+            ('https://example.org/event/shifts?action=view&shift_id=6443', 'https://example.org/event/'),
+        ]:
+            with patch.object(sys, 'argv', ['angel-booker', '--shift-url', url]), patch.object(s, 'run', return_value=0) as run:
+                self.assertEqual(s.main(), 0)
+                self.assertEqual(run.call_args.args[0].shift, 6443)
+                self.assertEqual(run.call_args.args[0].url, base)
+
+    def test_shift_url_rejects_invalid_targets(self):
+        import contextlib
+        import io
+        import sys
+        for arguments in [
+            ['--shift', '1', '--shift-url', BASE + 'shifts?action=view&shift_id=2'],
+            ['--shift-url', BASE + 'shifts?action=view&shift_id=1&shift_id=2'],
+            ['--shift-url', BASE + 'shifts?action=delete&shift_id=1'],
+            ['--shift-url', BASE + 'shifts?action=view&shift_id=0'],
+            ['--shift-url', 'http://example.org/shifts?action=view&shift_id=1'],
+        ]:
+            with patch.object(sys, 'argv', ['angel-booker'] + arguments), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                s.main()
+            self.assertEqual(error.exception.code, 2)
+
     def test_actual_web_shift_routes(self):
         self.assertTrue(s.is_shift_url(BASE + 'shifts?action=view&shift_id=4711', 4711))
         self.assertFalse(s.is_shift_url(BASE + 'shifts?action=view&shift_id=47110', 4711))

@@ -7,6 +7,16 @@ Python 3.9 oder neuer, keine zusätzlichen Pakete.
 ./angel-booker --shift 4711
 ```
 
+Alternativ die Schicht-URL übergeben (wegen `&` in Anführungszeichen):
+
+```sh
+./angel-booker --shift-url 'https://engel.events.ccc.de/shifts?action=view&shift_id=6443'
+```
+
+`--shift` und `--shift-url` sind Alternativen. Bei `--shift-url` werden Instanz
+und Schicht-ID aus der URL übernommen; deren Instanz hat Vorrang vor `--url`
+und `ANGEL_URL`.
+
 Standard-Instanz ist `https://engel.events.ccc.de/`. Mit `--url` oder `ANGEL_URL`
 kann eine andere Instanz gewählt werden.
 
