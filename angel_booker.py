@@ -33,10 +33,26 @@ class Page(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.url, self.links, self.forms, self.text = url, [], [], []
         self.form = None
+        self.heading = ''
+        self.section = ''
+        self.blocks = {}
+        self.capture = None
+        self.capture_text = []
+        self.heading_skip = 0
+        self.start_timestamp = None
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        if tag in ('h1', 'h4', 'p'):
+            self.capture = tag
+            self.capture_text = []
+        if self.capture == 'h1' and tag in ('a', 'small'):
+            self.heading_skip += 1
+        if tag == 'br' and self.capture:
+            self.capture_text.append(' ')
+        if self.capture == 'h1' and a.get('data-countdown-ts', '').isdigit():
+            self.start_timestamp = float(a['data-countdown-ts'])
         if tag == 'a' and a.get('href'):
             self.links.append(urljoin(self.url, a['href']))
         if tag == 'form':
@@ -48,11 +64,25 @@ class Page(HTMLParser):
                 self.form['fields'][a['name']] = a.get('value', '')
 
     def handle_endtag(self, tag):
+        if self.capture == 'h1' and tag in ('a', 'small'):
+            self.heading_skip = max(0, self.heading_skip - 1)
+        if tag == self.capture:
+            value = ' '.join(''.join(self.capture_text).split())
+            if tag == 'h1':
+                self.heading = value
+            elif tag == 'h4':
+                self.section = value.lower()
+            elif tag == 'p' and self.section:
+                self.blocks.setdefault(self.section, value)
+                self.section = ''
+            self.capture = None
         if tag == 'form':
             self.form = None
 
     def handle_data(self, data):
         self.text.append(data)
+        if self.capture and not (self.capture == 'h1' and self.heading_skip):
+            self.capture_text.append(data)
 
     @property
     def plain(self):
@@ -232,6 +262,40 @@ class ShiftJob:
     release: object = None
     initialized: bool = False
     release_retry_pending: bool = False
+    name: str = ''
+    starts_at: object = None
+    ends_at: object = None
+    details_loaded: bool = False
+
+
+def update_shift_details(page, args, job):
+    title = page.blocks.get('title') or page.blocks.get('titel')
+    name = page.heading
+    if title and title != name:
+        name = f'{name} — {title}' if name else title
+    if name:
+        job.name = name
+    def timestamp(labels):
+        value = next((page.blocks[label] for label in labels if label in page.blocks), '')
+        match = re.search(r'(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4}).*?(\d{2}:\d{2})', value)
+        if match:
+            fmt = '%Y-%m-%d %H:%M' if '-' in match[1] else '%d.%m.%Y %H:%M'
+            try:
+                return datetime.strptime(f'{match[1]} {match[2]}', fmt).replace(tzinfo=ZoneInfo(args.timezone)).timestamp()
+            except ValueError:
+                pass
+        return None
+    job.starts_at = page.start_timestamp or timestamp(('start', 'beginn')) or job.starts_at
+    job.ends_at = timestamp(('end', 'ende')) or job.ends_at
+    job.details_loaded = True
+
+
+def fetch_shift_details(client, args, job):
+    page = client.authenticated('shifts?' + urlencode({'action': 'view', 'shift_id': job.shift}))
+    if not is_shift_url(page.url, job.shift):
+        raise Error('Schichtseite nicht gefunden oder kein Zugriff.')
+    update_shift_details(page, args, job)
+    return page
 
 
 def attempt(client, args, job):
@@ -250,9 +314,7 @@ def attempt(client, args, job):
             job.status = 'Booked'
             job.booked = True
             return
-        page = client.authenticated('shifts?' + urlencode({'action': 'view', 'shift_id': job.shift}))
-        if not is_shift_url(page.url, job.shift):
-            raise Error('Schichtseite nicht gefunden oder kein Zugriff.')
+        page = fetch_shift_details(client, args, job)
         web_time = web_release(page, args.timezone)
         target = web_time if web_time is not None else job.release
         job.release = None
@@ -362,8 +424,11 @@ def load_jobs(path, base):
                 or (job.angel_type is not None and (type(job.angel_type) is not int or job.angel_type <= 0))
                 or type(job.next_at) not in (int, float) or not isinstance(job.status, str)
                 or any(type(getattr(job, flag)) is not bool for flag in
-                       ('booked', 'failed', 'initialized', 'release_retry_pending'))
+                       ('booked', 'failed', 'initialized', 'release_retry_pending', 'details_loaded'))
                 or (job.release is not None and type(job.release) not in (int, float))
+                or not isinstance(job.name, str)
+                or any(value is not None and type(value) not in (int, float)
+                       for value in (job.starts_at, job.ends_at))
                 or any(existing.shift == job.shift for existing in jobs)):
             raise Error('Invalid shift in state file.')
         jobs.append(job)
@@ -404,7 +469,13 @@ def run_tui(client, args):
                 return
             job, removed = request
             try:
-                attempt(ActiveClient(client, removed), args, job)
+                active = ActiveClient(client, removed)
+                if job.booked or job.next_at > time.time():
+                    fetch_shift_details(active, args, job)
+                else:
+                    attempt(active, args, job)
+                    if job.booked and not job.details_loaded:
+                        fetch_shift_details(active, args, job)
             except Removed:
                 pass
             except Exception as exc:
@@ -446,7 +517,8 @@ def run_tui(client, args):
                 busy = None
             if busy is None:
                 for i, job in enumerate(jobs):
-                    if not job.booked and not job.failed and job.next_at <= time.time():
+                    if not job.failed and ((not job.booked and job.next_at <= time.time())
+                                           or not job.details_loaded):
                         busy = job
                         removed = threading.Event()
                         tokens[:] = [removed]
@@ -457,15 +529,18 @@ def run_tui(client, args):
             put(0, 'Angel Booker | a: add | d: remove | r: retry error | arrows: select | q: quit')
             put(1, args.url)
             shift_width = min(12, max(5, max((len(str(j.shift)) for j in jobs), default=0)))
+            next_width = 25 if width >= 110 else 14
             time_width = 25
-            status_width = max(10, width - shift_width - time_width - 9)
-            def table_row(marker, shift, status, next_attempt):
-                cells = ((shift, shift_width), (status, status_width),
-                         (next_attempt, time_width))
+            remaining = max(20, width - shift_width - time_width - next_width - 15)
+            name_width = max(10, remaining * 2 // 5)
+            status_width = max(10, remaining - name_width)
+            def table_row(marker, shift, name, shift_time, status, next_attempt):
+                cells = ((shift, shift_width), (name, name_width), (shift_time, time_width),
+                         (status, status_width), (next_attempt, next_width))
                 return marker + ' ' + ' | '.join(str(value)[:size].ljust(size) for value, size in cells)
-            put(3, table_row(' ', 'Shift', 'Status', 'Next attempt (local)'))
+            put(3, table_row(' ', 'Shift', 'Name', 'Shift time', 'Status', 'Next attempt'))
             put(4, '--' + '-+-'.join('-' * size for size in
-                                  (shift_width, status_width, time_width)))
+                                  (shift_width, name_width, time_width, status_width, next_width)))
             visible = max(0, height - 8)
             selected = min(selected, max(0, len(jobs) - 1))
             offset = max(0, selected - max(1, visible) + 1)
@@ -474,9 +549,16 @@ def run_tui(client, args):
                 status = 'Checking / booking...' if job is busy else job.status
                 next_attempt = '-'
                 if job is not busy and job.next_at and not job.booked and not job.failed:
-                    next_attempt = datetime.fromtimestamp(job.next_at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
+                    next_attempt = datetime.fromtimestamp(job.next_at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z' if next_width == 25 else '%m-%d %H:%M:%S')
+                shift_time = '-'
+                if job.starts_at is not None:
+                    start = datetime.fromtimestamp(job.starts_at, ZoneInfo(args.timezone))
+                    shift_time = start.strftime('%m-%d %H:%M')
+                    if job.ends_at is not None:
+                        end = datetime.fromtimestamp(job.ends_at, ZoneInfo(args.timezone))
+                        shift_time += ' - ' + end.strftime('%H:%M' if start.date() == end.date() else '%m-%d %H:%M')
                 put(row, table_row('>' if i == selected else ' ', job.shift,
-                                   status, next_attempt))
+                                   job.name or '-', shift_time, status, next_attempt))
             if not jobs:
                 put(5, 'No shifts yet. Press a to add one.')
             put(height - 2, 'Shift ID or URL [optional: space + role ID]: ' + text if editing else message)

@@ -276,10 +276,11 @@ class Tests(unittest.TestCase):
             def get_wch(self): return next(self.keys)
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / 'shifts.json')
-            jobs = [s.ShiftJob(1, status='Booked', booked=True),
-                    s.ShiftJob(2, status='Waiting', next_at=2_000_000_000)]
+            jobs = [s.ShiftJob(1, status='Booked', booked=True, details_loaded=True,
+                               name='Welcome desk', starts_at=1798448400, ends_at=1798455600),
+                    s.ShiftJob(2, status='Waiting', next_at=2_000_000_000, details_loaded=True)]
             s.save_jobs(path, BASE, jobs)
-            args = argparse.Namespace(shift=None, angel_type=None, state_file=path, url=BASE)
+            args = argparse.Namespace(shift=None, angel_type=None, state_file=path, url=BASE, timezone='Europe/Berlin')
             window = Window(['d', 'd', 'a', '4', '2', ' ', '7', '\n', 'q'])
             # Keep newly added work queued, so removal itself must issue no requests.
             with patch.object(s.sys.stdin, 'isatty', return_value=True), \
@@ -293,7 +294,38 @@ class Tests(unittest.TestCase):
             restored = s.load_jobs(path, BASE)
             self.assertEqual([(j.shift, j.angel_type) for j in restored], [(42, 7)])
             self.assertTrue(any('Booked' in line for line in window.lines))
+            self.assertTrue(any('Welcome desk' in line and '12-28 10:00 - 12:00' in line
+                                for line in window.lines))
+            self.assertTrue(any('Name' in line and 'Shift time' in line for line in window.lines))
             self.assertTrue(any('Waiting' in line for line in window.lines))
+
+    def test_shift_name_and_times_from_web_header(self):
+        args = argparse.Namespace(timezone='Europe/Berlin')
+        for start_label, end_label, date in (('Start', 'End', '2026-12-28'),
+                                             ('Start', 'Ende', '28.12.2026')):
+            detail = page('<h1><a href="/user-shifts">Back</a> Welcome &amp; Help '
+                          '<small data-countdown-ts="1798448400">in 2 days</small></h1>'
+                          '<h4>Title</h4><p class="lead">Morning desk</p>'
+                          f'<h4>{start_label}</h4><p class="lead">{date} (Monday)<br>10:00</p>'
+                          f'<h4>{end_label}</h4><p class="lead">{date} (Monday)<br>12:00</p>')
+            job = s.ShiftJob(4711)
+            s.update_shift_details(detail, args, job)
+            self.assertEqual(job.name, 'Welcome & Help — Morning desk')
+            self.assertEqual(job.starts_at, 1798448400)
+            self.assertEqual(job.ends_at, datetime(2026, 12, 28, 12, tzinfo=ZoneInfo(args.timezone)).timestamp())
+            self.assertTrue(job.details_loaded)
+
+    def test_shift_details_fallback_without_countdown(self):
+        job = s.ShiftJob(4711)
+        args = argparse.Namespace(timezone='Europe/Berlin')
+        s.update_shift_details(page('<h1>Night desk</h1><h4>Start</h4><p>2026-12-28<br>23:00</p>'
+                                    '<h4>End</h4><p>2026-12-29<br>01:00</p>'), args, job)
+        self.assertEqual(job.name, 'Night desk')
+        self.assertEqual(job.ends_at - job.starts_at, 7200)
+        # A page without metadata must not erase already known information.
+        s.update_shift_details(page('Unavailable'), args, job)
+        self.assertEqual(job.name, 'Night desk')
+        self.assertEqual(job.ends_at - job.starts_at, 7200)
 
     def test_cross_origin_redirect_rejected(self):
         from urllib.request import Request

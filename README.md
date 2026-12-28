@@ -10,8 +10,9 @@ Python 3.9 oder neuer, keine zusätzlichen Pakete.
 Mit `a` eine Schicht per ID oder vollständiger Schicht-URL hinzufügen; optional
 hinter einem Leerzeichen die Engeltyp-ID angeben (z. B. `4711 7`). URLs müssen
 zur gleichen Instanz gehören. Mit den Pfeiltasten eine Schicht auswählen.
-Die Liste zeigt Freischaltzeitpunkt, nächsten Versuch, Fehler und bestätigte
-Buchungen. Auch nach erfolgreichen Buchungen läuft die TUI weiter.
+Die Tabelle zeigt Name, Start- und Endzeit der Schicht (in der Instanz-Zeitzone),
+Status und nächsten Versuch. Name und Zeiten werden von der Schichtseite geladen
+und lokal gespeichert; bis zum Laden steht dort `-`. Auch nach erfolgreichen Buchungen läuft die TUI weiter.
 
 Mit `d` wird die ausgewählte Schicht **nur aus der lokalen Liste entfernt**.
 Weitere Versuche werden gestoppt. **Bestehende Buchungen werden niemals storniert.**
