@@ -1,11 +1,44 @@
 # angel-booker
 
-Wartet auf eine Engelsystem-Schicht und meldet das eigene Konto dafür an.
+Verwaltet mehrere Engelsystem-Schichten in einer dauerhaft laufenden TUI und meldet das eigene Konto dafür an.
 Python 3.9 oder neuer, keine zusätzlichen Pakete.
+
+```sh
+./angel-booker
+```
+
+Mit `a` eine Schicht per ID oder vollständiger Schicht-URL hinzufügen; optional
+hinter einem Leerzeichen die Engeltyp-ID angeben (z. B. `4711 7`). URLs müssen
+zur gleichen Instanz gehören. Mit den Pfeiltasten eine Schicht auswählen.
+Die Liste zeigt Freischaltzeitpunkt, nächsten Versuch, Fehler und bestätigte
+Buchungen. Auch nach erfolgreichen Buchungen läuft die TUI weiter.
+
+Mit `d` wird die ausgewählte Schicht **nur aus der lokalen Liste entfernt**.
+Weitere Versuche werden gestoppt. **Bestehende Buchungen werden niemals storniert.**
+Eine bereits gesendete Anmeldung kann noch erfolgreich abgeschlossen werden.
+Mit `r` einen Fehler erneut versuchen; mit `q` die TUI beenden.
+
+Die Liste samt Status und nächsten Prüfzeitpunkten wird automatisch atomar in
+`shifts.json` gespeichert und beim nächsten Start wieder geladen. Die Datei enthält
+keine Passwörter oder Sitzungscookies. Mit `--state-file /pfad/schichten.json`
+einen anderen Speicherort wählen, etwa für eine zweite Instanz. Eine Statusdatei
+gehört jeweils zu genau einer Instanz. Bestätigte Buchungen werden beim Neustart
+als solche angezeigt; noch offene Anmeldungen werden vor einem Versuch erneut
+auf der Website geprüft. Fehler bleiben sichtbar und können mit `r` erneut versucht werden.
+
+Optional direkt mit einer zusätzlichen Schicht starten:
 
 ```sh
 ./angel-booker --shift 4711
 ```
+
+Für das bisherige Verhalten ohne TUI (eine Schicht buchen, dann beenden):
+
+```sh
+./angel-booker --once --shift 4711
+```
+
+`--once` verwendet die lokale TUI-Schichtliste nicht.
 
 Alternativ die Schicht-URL übergeben (wegen `&` in Anführungszeichen):
 
@@ -20,7 +53,12 @@ und `ANGEL_URL`.
 Standard-Instanz ist `https://engel.events.ccc.de/`. Mit `--url` oder `ANGEL_URL`
 kann eine andere Instanz gewählt werden.
 
-Ohne gespeicherte Sitzung fragt das Tool den Engelnamen interaktiv mit
+Beim Start prüft das Tool die Sitzung über „Meine Schichten“. Auch vorhandene
+Cookies können zu einer anonymen oder abgelaufenen Sitzung gehören; dann wird
+die Anmeldung erneut abgefragt. Nach dem Login wird der Zugriff nochmals geprüft.
+Eine zuvor abgebrochene Anmeldung verhindert daher keine erneute Passwortabfrage.
+
+Ohne gültige Sitzung fragt das Tool den Engelnamen interaktiv mit
 `Engelname:` und danach das Passwort verdeckt mit `Passwort:` ab.
 Es müssen keine Umgebungsvariablen gesetzt werden. Optional lässt sich der
 Engelname über `--user` oder `ANGEL_USER` und das Passwort über `ANGEL_PASSWORD`
@@ -44,8 +82,9 @@ Die Datei enthält Zugangsdaten: privat halten und nicht committen.
 - Ältere API-Versionen liefern das Feld möglicherweise nicht. Fehlender
   API-Zugang oder fehlendes Feld führen zur Verwendung der Schichtseite.
   Ein dort angezeigter Zeitpunkt hat Vorrang.
-- Nach Freischaltung prüft das Tool bei belegter oder anderweitig nicht
-  buchbarer Schicht alle 60 Sekunden erneut. Ein Rennen um den letzten Platz
+- Schlägt die Buchung unmittelbar nach dem Warten auf die Freischaltung fehl,
+  versucht das Tool es nach 5 Sekunden noch einmal. Danach prüft es bei belegter
+  oder anderweitig nicht buchbarer Schicht alle 60 Sekunden erneut. Ein Rennen um den letzten Platz
   wird ebenfalls durch erneute Prüfung behandelt.
 - Die Website liefert den Zeitpunkt nur minutengenau. Unbekannte Sprachen oder
   Datumsformate führen zu Prüfungen alle 60 Sekunden.
@@ -57,10 +96,11 @@ Die Datei enthält Zugangsdaten: privat halten und nicht committen.
   Ein erfolgreicher HTTP-Status allein gilt nicht als Buchungsbestätigung.
 - Bei mehreren verfügbaren Engeltypen mit `--angel-type 7` auswählen.
   Privilegierte Formulare zum Eintragen anderer Personen werden abgelehnt.
-- Strg+C beendet mit Status 130; Fehler mit 1; bestätigte Anmeldung mit 0.
+- Strg+C beendet mit Status 130; `q` beendet die TUI mit 0. Im Modus `--once` beenden Fehler mit 1 und bestätigte Anmeldung mit 0.
 
-Eine abgelaufene Sitzung beendet den Lauf. Netzwerkfehler im Polling werden nach
-60 Sekunden erneut geprüft; bei HTTP 429 wird ein numerisches `Retry-After`
+Eine abgelaufene Sitzung wird in der TUI als Fehler angezeigt; im Modus `--once` beendet sie den Lauf. Netzwerkfehler im Polling werden nach
+60 Sekunden erneut geprüft (direkt nach der erwarteten Freischaltung einmal nach
+5 Sekunden); bei HTTP 429 wird ein numerisches `Retry-After`
 berücksichtigt. Vor einem erneuten Buchungsversuch wird geprüft, ob der vorherige
 bereits erfolgreich war. Anmeldung und API-Abfrage haben jeweils 30 Sekunden
 HTTP-Timeout. HTTPS ist erforderlich.

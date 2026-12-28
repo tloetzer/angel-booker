@@ -14,6 +14,107 @@ def page(html, path='shifts?action=view&shift_id=4711'):
 
 
 class Tests(unittest.TestCase):
+    def test_interrupted_login_prompts_again_despite_saved_cookies(self):
+        from unittest.mock import Mock
+        client = s.Client.__new__(s.Client)
+        client.base = BASE
+        client.has_cookies = True  # Anonymous cookies survived the first login page.
+        form = page('<form action="/login" method="post"><input name="login">'
+                    '<input name="password"><input name="_token" value="csrf"></form>', 'login')
+        client.page = Mock(side_effect=[form, form, form, form,
+                                        page('Welcome', 'news'), page('My shifts', 'users?action=view')])
+        args = argparse.Namespace(url=BASE, cookies='cookies', user=None)
+        with patch.object(s, 'Client', return_value=client), \
+                patch.dict(s.os.environ, {}, clear=True), \
+                patch('builtins.input', side_effect=[KeyboardInterrupt(), 'angel']) as prompt, \
+                patch.object(s.getpass, 'getpass', return_value='password'):
+            with self.assertRaises(KeyboardInterrupt):
+                s.login(args)
+            self.assertIs(s.login(args), client)
+        self.assertEqual(prompt.call_count, 2)
+        self.assertEqual(client.page.call_args_list[-1].args, ('users?action=view',))
+        fields = client.page.call_args_list[-2].args[1]
+        self.assertEqual(fields['_token'], 'csrf')
+        self.assertEqual(fields['login'], 'angel')
+
+    def test_valid_session_skips_credentials(self):
+        from unittest.mock import Mock
+        client = s.Client.__new__(s.Client)
+        client.base = BASE
+        client.page = Mock(return_value=page('My shifts', 'users?action=view'))
+        args = argparse.Namespace(url=BASE, cookies='cookies')
+        with patch.object(s, 'Client', return_value=client), \
+                patch('builtins.input') as prompt, patch.object(s.getpass, 'getpass') as password:
+            self.assertIs(s.login(args), client)
+        prompt.assert_not_called()
+        password.assert_not_called()
+        client.page.assert_called_once_with('users?action=view')
+
+    def test_login_post_requires_authenticated_followup(self):
+        from unittest.mock import Mock
+        client = s.Client.__new__(s.Client)
+        client.base = BASE
+        form = page('<form method="post"><input name="login"><input name="password"></form>', 'login')
+        client.page = Mock(side_effect=[form, form, page('Redirected', 'news'), form])
+        args = argparse.Namespace(url=BASE, cookies='cookies', user='angel')
+        with patch.object(s, 'Client', return_value=client), \
+                patch.dict(s.os.environ, {'ANGEL_PASSWORD': 'password'}), \
+                self.assertRaises(s.AuthenticationError):
+            s.login(args)
+        self.assertEqual(client.page.call_args_list[-1].args, ('users?action=view',))
+
+    def test_auth_failure_distinguished_from_network_errors(self):
+        from unittest.mock import Mock
+        from urllib.error import HTTPError, URLError
+        client = s.Client.__new__(s.Client)
+        client.base = BASE
+        for response in (page('Please log in', 'login'),
+                         HTTPError(BASE, 401, 'Unauthorized', {}, None)):
+            client.page = Mock(side_effect=response) if isinstance(response, Exception) else Mock(return_value=response)
+            with self.assertRaises(s.AuthenticationError):
+                client.authenticated('users?action=view')
+        args = argparse.Namespace(url=BASE, cookies='cookies')
+        client.page = Mock(side_effect=URLError('offline'))
+        with patch.object(s, 'Client', return_value=client), patch('builtins.input') as prompt:
+            with self.assertRaises(URLError):
+                s.login(args)
+        prompt.assert_not_called()
+
+    def test_guest_home_redirect_is_not_successful_authentication(self):
+        from unittest.mock import Mock
+        client = s.Client.__new__(s.Client)
+        client.base = BASE
+        client.page = Mock(return_value=page('Public home, no password form', ''))
+        with self.assertRaises(s.AuthenticationError):
+            client.authenticated('users?action=view')
+
+    def test_startup_avoids_guest_404_route(self):
+        from unittest.mock import Mock
+        client = s.Client.__new__(s.Client)
+        client.base = BASE
+        form = page('<form action="/login" method="post"><input name="login">'
+                    '<input name="password"></form>', 'login')
+        def response(path, fields=None):
+            if path == 'user-myshifts':
+                raise s.HTTPError(BASE + path, 404, 'Not Found', {}, None)
+            if path == 'users?action=view':
+                return (page('My shifts', path) if client.logged_in
+                        else page('Public home', ''))
+            if path == 'login':
+                return form
+            if path == BASE + 'login' and fields is not None:
+                client.logged_in = True
+                return page('Welcome', 'news')
+            self.fail(f'Unexpected path: {path}')
+        client.logged_in = False
+        client.page = Mock(side_effect=response)
+        args = argparse.Namespace(url=BASE, cookies='cookies', user='angel')
+        with patch.object(s, 'Client', return_value=client), \
+                patch.dict(s.os.environ, {'ANGEL_PASSWORD': 'password'}):
+            self.assertIs(s.login(args), client)
+        self.assertTrue(client.logged_in)
+        self.assertEqual(client.page.call_args_list[-1].args, ('users?action=view',))
+
     def test_release_notice_only_and_timezone(self):
         de = page('<div>Diese Schicht liegt in der fernen Zukunft. Du kannst dich ab <b>28.12.2026 10:30</b> eintragen.</div>')
         expected = datetime(2026, 12, 28, 10, 30, tzinfo=ZoneInfo('Europe/Berlin')).timestamp()
@@ -45,13 +146,13 @@ class Tests(unittest.TestCase):
                 self.reads = 0
                 self.registered = False
             def authenticated(self, path):
-                if path == 'user-myshifts':
+                if path == 'users?action=view':
                     return page('<a href="/shifts?action=view&amp;shift_id=4711">Own</a>' if self.registered else '', path)
                 if path == 'shifts?action=view&shift_id=4711':
                     self.reads += 1
                     if self.reads == 1:
                         return page('It becomes available for signup at 2026-12-28 10:30.')
-                    if self.reads == 2:
+                    if self.reads in (2, 3):
                         return page('Occupied')
                     return page('<a href="/shift-entries?action=create&amp;shift_id=4711&amp;angeltype_id=7">Sign up</a>')
                 return page('<form method="post"><input name="_token" value="secret"><textarea name="comment"></textarea><button name="submit">Save</button></form>', path)
@@ -66,8 +167,9 @@ class Tests(unittest.TestCase):
         with patch.object(s, 'Client', Fake), patch.object(s.time, 'time', return_value=100), patch.object(s, 'wait_until', side_effect=wait):
             self.assertEqual(s.run(args), 0)
         self.assertEqual(events[0], datetime(2026, 12, 28, 10, 30, tzinfo=ZoneInfo('Europe/Berlin')).timestamp())
-        self.assertEqual(events[1], 160)
-        self.assertEqual(events[2]['_token'], 'secret')
+        self.assertEqual(events[1], 105)
+        self.assertEqual(events[2], 160)
+        self.assertEqual(events[3]['_token'], 'secret')
 
     def test_shift_url_cli(self):
         import sys
@@ -105,6 +207,93 @@ class Tests(unittest.TestCase):
         with patch.object(s.time, 'time', side_effect=[100, 130, 160]), patch.object(s.time, 'sleep') as sleep:
             s.wait_until(160)
         self.assertEqual([x.args[0] for x in sleep.call_args_list], [30, 30])
+
+    def test_state_round_trip_and_instance_guard(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'shifts.json')
+            self.assertEqual(s.load_jobs(path, BASE), [])
+            jobs = [s.ShiftJob(1, status='Waiting', next_at=1234,
+                               release_retry_pending=True),
+                    s.ShiftJob(2, status='Booked', booked=True)]
+            s.save_jobs(path, BASE, jobs)
+            self.assertEqual(s.load_jobs(path, BASE), jobs)
+            with self.assertRaises(s.Error):
+                s.load_jobs(path, 'https://other.example/')
+            s.save_jobs(path, BASE, jobs[1:])
+            self.assertEqual([j.shift for j in s.load_jobs(path, BASE)], [2])
+            self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+
+    def test_waiting_job_does_not_block_another_shift(self):
+        class Fake:
+            def authenticated(self, path):
+                if path == 'users?action=view':
+                    return page('<a href="/shifts/2">Booked</a>', path)
+                return page('It becomes available for signup at 2026-12-28 10:30.', path)
+        args = argparse.Namespace(api_key=None, timezone='Europe/Berlin')
+        waiting, booked = s.ShiftJob(4711), s.ShiftJob(2)
+        with patch.object(s.time, 'time', return_value=100), patch.object(s.time, 'sleep') as sleep:
+            s.attempt(Fake(), args, waiting)
+            s.attempt(Fake(), args, booked)
+        self.assertEqual(waiting.status, 'Waiting')
+        self.assertTrue(booked.booked)
+        sleep.assert_not_called()
+
+    def test_added_shift_validation(self):
+        self.assertEqual(s.parse_added_shift('42', BASE), 42)
+        self.assertEqual(s.parse_added_shift(BASE + 'shifts?action=view&shift_id=42', BASE), 42)
+        for value in ('0', '-1', 'https://other.example/shifts?action=view&shift_id=42',
+                      BASE + 'shifts?action=delete&shift_id=42'):
+            with self.assertRaises(s.Error):
+                s.parse_added_shift(value, BASE)
+
+    def test_removal_stops_further_requests(self):
+        import threading
+        from unittest.mock import Mock
+        client = Mock()
+        removed = threading.Event()
+        active = s.ActiveClient(client, removed)
+        active.authenticated('users?action=view')
+        removed.set()
+        with self.assertRaises(s.Removed):
+            active.page('signup', {'submit': '1'})
+        client.page.assert_not_called()
+
+    def test_tui_add_remove_and_restore_without_cancelling_bookings(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        class Window:
+            def __init__(self, keys):
+                self.keys = iter(keys)
+                self.lines = []
+            def timeout(self, value): pass
+            def getmaxyx(self): return 24, 160
+            def erase(self): pass
+            def refresh(self): pass
+            def addnstr(self, y, x, text, count): self.lines.append(text)
+            def get_wch(self): return next(self.keys)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'shifts.json')
+            jobs = [s.ShiftJob(1, status='Booked', booked=True),
+                    s.ShiftJob(2, status='Waiting', next_at=2_000_000_000)]
+            s.save_jobs(path, BASE, jobs)
+            args = argparse.Namespace(shift=None, angel_type=None, state_file=path, url=BASE)
+            window = Window(['d', 'd', 'a', '4', '2', ' ', '7', '\n', 'q'])
+            # Keep newly added work queued, so removal itself must issue no requests.
+            with patch.object(s.sys.stdin, 'isatty', return_value=True), \
+                    patch.object(s.sys.stdout, 'isatty', return_value=True), \
+                    patch.object(s.curses, 'wrapper', side_effect=lambda fn: fn(window)), \
+                    patch.object(s.threading.Thread, 'start'):
+                client = Mock()
+                self.assertEqual(s.run_tui(client, args), 0)
+            client.assert_not_called()
+            self.assertEqual(client.mock_calls, [])
+            restored = s.load_jobs(path, BASE)
+            self.assertEqual([(j.shift, j.angel_type) for j in restored], [(42, 7)])
+            self.assertTrue(any('Booked' in line for line in window.lines))
+            self.assertTrue(any('Waiting' in line for line in window.lines))
 
     def test_cross_origin_redirect_rejected(self):
         from urllib.request import Request

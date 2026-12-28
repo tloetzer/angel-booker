@@ -1,5 +1,10 @@
 """Engelsystem CLI using the regular, CSRF-protected signup flow."""
 import argparse
+import curses
+import queue
+import threading
+import tempfile
+from dataclasses import asdict, dataclass, replace
 import getpass
 import http.cookiejar
 import json
@@ -16,6 +21,10 @@ from zoneinfo import ZoneInfo
 
 
 class Error(Exception):
+    pass
+
+
+class AuthenticationError(Error):
     pass
 
 
@@ -101,9 +110,25 @@ class Client:
         return json.loads(raw)['data']
 
     def authenticated(self, path):
-        page = self.page(path)
+        try:
+            page = self.page(path)
+        except HTTPError as exc:
+            if exc.code == 401:
+                exc.close()
+                raise AuthenticationError('Sitzung abgelaufen. Bitte erneut anmelden bzw. Cookies erneuern.') from exc
+            raise
         if page.login or urlsplit(page.url).path.rstrip('/').endswith('/login'):
-            raise Error('Sitzung abgelaufen. Bitte erneut anmelden bzw. Cookies erneuern.')
+            raise AuthenticationError('Sitzung abgelaufen. Bitte erneut anmelden bzw. Cookies erneuern.')
+        # The public users controller sends guests to the home page, which may
+        # contain no login form. Only the requested own-profile page proves access.
+        if path == 'users?action=view':
+            expected = urlsplit(urljoin(self.base, path))
+            actual = urlsplit(page.url)
+            query = parse_qs(actual.query)
+            if (not same_origin(page.url, self.base)
+                    or actual.path.rstrip('/') != expected.path.rstrip('/')
+                    or query.get('action') != ['view'] or 'user_id' in query):
+                raise AuthenticationError('Sitzung nicht angemeldet. Bitte erneut anmelden.')
         return page
 
 
@@ -167,88 +192,360 @@ def wait_until(timestamp):
         time.sleep(min(remaining, 30))
 
 
-def run(args):
+def login(args):
     client = Client(args.url, args.cookies)
-    if not client.has_cookies:
-        page = client.page('login')
-        forms = [f for f in page.forms if 'login' in f['fields'] and 'password' in f['fields']]
-        if len(forms) != 1:
-            raise Error('Kein eindeutiges Passwort-Login gefunden. Für SSO --cookies verwenden.')
-        form = forms[0]
-        fields = dict(form['fields'], login=args.user or input('Engelname: '),
-                      password=os.environ.get('ANGEL_PASSWORD') or getpass.getpass('Passwort: '), submit='1')
-        if form['method'] != 'post':
-            raise Error('Login-Formular verwendet kein POST.')
-        page = client.page(form['url'], fields)
-        if page.login:
-            raise Error('Login fehlgeschlagen.')
-    # Verify login and check existing registration before any attempt.
-    if is_own_shift(client.authenticated('user-myshifts'), args.shift):
-        print(f'Erfolg: Du bist bereits für Schicht {args.shift} eingetragen.')
-        return 0
-    release = None
-    if args.api_key:
-        try:
-            release = api_release(client, args.api_key, args.shift)
-        except (HTTPError, URLError, ValueError, KeyError) as exc:
-            print(f'API-Zeitpunkt nicht verfügbar ({type(exc).__name__}); verwende Schichtseite.', file=sys.stderr)
-    while True:
-        try:
-            if is_own_shift(client.authenticated('user-myshifts'), args.shift):
-                print(f'Erfolg: Du bist für Schicht {args.shift} eingetragen.')
-                return 0
-            page = client.authenticated('shifts?' + urlencode({'action': 'view', 'shift_id': args.shift}))
-            if not is_shift_url(page.url, args.shift):
-                raise Error('Schichtseite nicht gefunden oder kein Zugriff.')
-            web_time = web_release(page, args.timezone)
-            target = web_time if web_time is not None else release
-            release = None
-            if target is not None and target > time.time():
-                wait_until(target)
-                continue
-            links = signup_links(page, args.shift, args.angel_type)
-            if len(links) > 1:
-                ids = [parse_qs(urlsplit(link).query)['angeltype_id'][0] for link in links]
-                raise Error('Mehrere Engeltypen verfügbar: ' + ', '.join(ids) + '. Bitte --angel-type angeben.')
-            if links:
-                confirmation = client.authenticated(links[0])
-                forms = [f for f in confirmation.forms if 'comment' in f['fields'] and 'submit' in f['fields']]
-                if forms:
-                    if len(forms) != 1 or forms[0]['method'] != 'post':
-                        raise Error('Unerwartetes Anmeldeformular.')
-                    form = forms[0]
-                    # Do not submit privileged forms that can register another user.
-                    if 'user_id' in form['fields'] or 'angeltype_id' in form['fields']:
-                        raise Error('Privilegiertes Anmeldeformular wird nicht unterstützt.')
-                    client.page(form['url'], dict(form['fields'], submit='1', comment=''))
-                elif any('user_id' in f['fields'] for f in confirmation.forms):
+    # Anonymous sessions also have cookies, e.g. after an interrupted login.
+    try:
+        client.authenticated('users?action=view')
+    except AuthenticationError:
+        pass
+    else:
+        return client
+    page = client.page('login')
+    forms = [f for f in page.forms if 'login' in f['fields'] and 'password' in f['fields']]
+    if len(forms) != 1:
+        raise Error('Kein eindeutiges Passwort-Login gefunden. Für SSO --cookies verwenden.')
+    form = forms[0]
+    fields = dict(form['fields'], login=args.user or input('Engelname: '),
+                  password=os.environ.get('ANGEL_PASSWORD') or getpass.getpass('Passwort: '), submit='1')
+    if form['method'] != 'post':
+        raise Error('Login-Formular verwendet kein POST.')
+    page = client.page(form['url'], fields)
+    if page.login or urlsplit(page.url).path.rstrip('/').endswith('/login'):
+        raise AuthenticationError('Login fehlgeschlagen.')
+    # A redirect or a successful POST alone does not prove authentication.
+    try:
+        client.authenticated('users?action=view')
+    except AuthenticationError as exc:
+        raise AuthenticationError('Login fehlgeschlagen. Bitte erneut anmelden.') from exc
+    return client
+
+
+@dataclass
+class ShiftJob:
+    shift: int
+    angel_type: object = None
+    status: str = 'Queued'
+    next_at: float = 0
+    booked: bool = False
+    failed: bool = False
+    release: object = None
+    initialized: bool = False
+    release_retry_pending: bool = False
+
+
+def attempt(client, args, job):
+    """Perform one attempt; waiting is handled by the scheduler."""
+    delay = 5 if job.release_retry_pending else 60
+    job.release_retry_pending = False
+    try:
+        if not job.initialized:
+            job.initialized = True
+            if args.api_key:
+                try:
+                    job.release = api_release(client, args.api_key, job.shift)
+                except (HTTPError, URLError, ValueError, KeyError):
+                    pass  # The web notice remains authoritative.
+        if is_own_shift(client.authenticated('users?action=view'), job.shift):
+            job.status = 'Booked'
+            job.booked = True
+            return
+        page = client.authenticated('shifts?' + urlencode({'action': 'view', 'shift_id': job.shift}))
+        if not is_shift_url(page.url, job.shift):
+            raise Error('Schichtseite nicht gefunden oder kein Zugriff.')
+        web_time = web_release(page, args.timezone)
+        target = web_time if web_time is not None else job.release
+        job.release = None
+        if target is not None and target > time.time():
+            job.next_at = target
+            job.status = 'Waiting'
+            job.release_retry_pending = True
+            return
+        links = signup_links(page, job.shift, job.angel_type)
+        if len(links) > 1:
+            ids = [parse_qs(urlsplit(link).query)['angeltype_id'][0] for link in links]
+            raise Error('Mehrere Engeltypen verfügbar: ' + ', '.join(ids) + '. Bitte --angel-type angeben.')
+        if links:
+            confirmation = client.authenticated(links[0])
+            forms = [f for f in confirmation.forms if 'comment' in f['fields'] and 'submit' in f['fields']]
+            if forms:
+                if len(forms) != 1 or forms[0]['method'] != 'post':
+                    raise Error('Unerwartetes Anmeldeformular.')
+                form = forms[0]
+                # Do not submit privileged forms that can register another user.
+                if 'user_id' in form['fields'] or 'angeltype_id' in form['fields']:
                     raise Error('Privilegiertes Anmeldeformular wird nicht unterstützt.')
-            if is_own_shift(client.authenticated('user-myshifts'), args.shift):
-                print(f'Erfolg: Du bist für Schicht {args.shift} eingetragen.')
-                return 0
-            print(f'Schicht {args.shift} derzeit nicht buchbar. Nächste Prüfung in 60 Sekunden.', flush=True)
-        except HTTPError as exc:
-            if exc.code not in (429, 500, 502, 503, 504):
-                raise Error(f'HTTP {exc.code} bei {urlsplit(exc.url)._replace(query="", fragment="").geturl()}: Anfrage abgelehnt.') from exc
-            delay = 60
+                client.page(form['url'], dict(form['fields'], submit='1', comment=''))
+            elif any('user_id' in f['fields'] for f in confirmation.forms):
+                raise Error('Privilegiertes Anmeldeformular wird nicht unterstützt.')
+        if is_own_shift(client.authenticated('users?action=view'), job.shift):
+            job.status = 'Booked'
+            job.booked = True
+            return
+        job.status = 'Retrying full/unavailable shift at'
+    except HTTPError as exc:
+        if exc.code not in (429, 500, 502, 503, 504):
+            raise Error(f'HTTP {exc.code}: Anfrage abgelehnt.') from exc
+        if exc.code == 429:
+            delay = max(delay, 60)
+        try:
+            delay = max(delay, int(exc.headers.get('Retry-After', str(delay))))
+        except ValueError:
+            pass
+        job.status = f'Retrying HTTP {exc.code} at'
+    except (URLError, TimeoutError, ConnectionError):
+        job.status = 'Retrying network error at'
+    job.next_at = time.time() + delay
+
+
+def run(args):
+    client = login(args)
+    if not getattr(args, 'once', True):
+        return run_tui(client, args)
+    job = ShiftJob(args.shift, args.angel_type)
+    while not job.booked:
+        attempt(client, args, job)
+        if not job.booked:
+            print(f'Shift {job.shift}: {job.status}', flush=True)
+            wait_until(job.next_at)
+    print(f'Erfolg: Du bist für Schicht {job.shift} eingetragen.')
+    return 0
+
+
+def parse_added_shift(value, base):
+    """Accept an ID or a shift URL belonging to this session's instance."""
+    if re.fullmatch(r'[0-9]+', value) and int(value) > 0:
+        return int(value)
+    parsed = urlsplit(value)
+    query = parse_qs(parsed.query)
+    ids = query.get('shift_id', [])
+    expected = urljoin(base.rstrip('/') + '/', 'shifts')
+    if (parsed.scheme == 'https' and not parsed.username and not parsed.password
+            and not parsed.fragment and parsed._replace(query='', fragment='').geturl() == expected
+            and query.get('action') == ['view'] and len(ids) == 1
+            and re.fullmatch(r'[0-9]+', ids[0]) and int(ids[0]) > 0):
+        return int(ids[0])
+    raise Error('Enter a positive shift ID or a shift URL from this instance.')
+
+
+class Removed(Exception):
+    """The local job was removed; do not make further requests."""
+
+
+class ActiveClient:
+    def __init__(self, client, removed):
+        self.client, self.removed = client, removed
+
+    def __getattr__(self, name):
+        method = getattr(self.client, name)
+        def call(*args, **kwargs):
+            if self.removed.is_set():
+                raise Removed()
+            return method(*args, **kwargs)
+        return call
+
+
+def load_jobs(path, base):
+    try:
+        with open(path) as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return []
+    if data.get('version') != 1 or data.get('url') != base.rstrip('/') + '/':
+        raise Error('State file belongs to another instance or has an unsupported version. Use --state-file.')
+    jobs = []
+    for value in data['shifts']:
+        job = ShiftJob(**value)
+        if job.status == 'Waiting until':
+            job.status = 'Waiting'
+        if (type(job.shift) is not int or job.shift <= 0
+                or (job.angel_type is not None and (type(job.angel_type) is not int or job.angel_type <= 0))
+                or type(job.next_at) not in (int, float) or not isinstance(job.status, str)
+                or any(type(getattr(job, flag)) is not bool for flag in
+                       ('booked', 'failed', 'initialized', 'release_retry_pending'))
+                or (job.release is not None and type(job.release) not in (int, float))
+                or any(existing.shift == job.shift for existing in jobs)):
+            raise Error('Invalid shift in state file.')
+        jobs.append(job)
+    return jobs
+
+
+def save_jobs(path, base, jobs):
+    """Atomically replace the local list, without storing session credentials."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix='.angel-booker-', dir=directory)
+    try:
+        with os.fdopen(fd, 'w') as file:
+            json.dump({'version': 1, 'url': base.rstrip('/') + '/',
+                       'shifts': [asdict(job) for job in jobs]}, file, indent=2)
+            file.write('\n')
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def run_tui(client, args):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise Error('The TUI requires a terminal. Use --once for a single shift.')
+    jobs = load_jobs(args.state_file, args.url)
+    if args.shift and not any(job.shift == args.shift for job in jobs):
+        jobs.append(ShiftJob(args.shift, args.angel_type))
+    save_jobs(args.state_file, args.url, jobs)
+    requests, results = queue.Queue(), queue.Queue()
+    tokens = []
+
+    def worker():
+        while True:
+            request = requests.get()
+            if request is None:
+                return
+            job, removed = request
             try:
-                delay = max(delay, int(exc.headers.get('Retry-After', '60')))
-            except ValueError:
+                attempt(ActiveClient(client, removed), args, job)
+            except Removed:
                 pass
-            print(f'HTTP {exc.code}; erneuter Versuch in {delay} Sekunden.', flush=True)
-            wait_until(time.time() + delay)
-            continue
-        except (URLError, TimeoutError, ConnectionError):
-            # After an uncertain POST, always check registration on the next pass.
-            print('Netzwerkfehler; erneute Prüfung in 60 Sekunden.', flush=True)
-        wait_until(time.time() + 60)
+            except Exception as exc:
+                job.status = f'Error: {exc}'
+                job.failed = True
+            results.put((job, removed))
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    def screen(win):
+        win.timeout(100)
+        busy = None
+        selected = 0
+        removed = None
+        editing = False
+        text = ''
+        message = ''
+        def put(y, value):
+            height, width = win.getmaxyx()
+            if 0 <= y < height and width > 1:
+                try:
+                    win.addnstr(y, 0, value, width - 1)
+                except curses.error:
+                    pass
+        while True:
+            try:
+                completed, finished_token = results.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                # Only the UI thread mutates the displayed job list.
+                if not finished_token.is_set():
+                    for i, job in enumerate(jobs):
+                        if job is busy:
+                            jobs[i] = completed
+                            break
+                    save_jobs(args.state_file, args.url, jobs)
+                busy = None
+            if busy is None:
+                for i, job in enumerate(jobs):
+                    if not job.booked and not job.failed and job.next_at <= time.time():
+                        busy = job
+                        removed = threading.Event()
+                        tokens[:] = [removed]
+                        requests.put((replace(job), removed))
+                        break
+            win.erase()
+            height, width = win.getmaxyx()
+            put(0, 'Angel Booker | a: add | d: remove | r: retry error | arrows: select | q: quit')
+            put(1, args.url)
+            shift_width = min(12, max(5, max((len(str(j.shift)) for j in jobs), default=0)))
+            time_width = 25
+            status_width = max(10, width - shift_width - time_width - 9)
+            def table_row(marker, shift, status, next_attempt):
+                cells = ((shift, shift_width), (status, status_width),
+                         (next_attempt, time_width))
+                return marker + ' ' + ' | '.join(str(value)[:size].ljust(size) for value, size in cells)
+            put(3, table_row(' ', 'Shift', 'Status', 'Next attempt (local)'))
+            put(4, '--' + '-+-'.join('-' * size for size in
+                                  (shift_width, status_width, time_width)))
+            visible = max(0, height - 8)
+            selected = min(selected, max(0, len(jobs) - 1))
+            offset = max(0, selected - max(1, visible) + 1)
+            for row, i in enumerate(range(offset, min(len(jobs), offset + visible)), 5):
+                job = jobs[i]
+                status = 'Checking / booking...' if job is busy else job.status
+                next_attempt = '-'
+                if job is not busy and job.next_at and not job.booked and not job.failed:
+                    next_attempt = datetime.fromtimestamp(job.next_at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
+                put(row, table_row('>' if i == selected else ' ', job.shift,
+                                   status, next_attempt))
+            if not jobs:
+                put(5, 'No shifts yet. Press a to add one.')
+            put(height - 2, 'Shift ID or URL [optional: space + role ID]: ' + text if editing else message)
+            put(height - 1, 'Enter: add | Esc: cancel' if editing else f'{len(jobs)} shifts | {sum(j.booked for j in jobs)} booked')
+            win.refresh()
+            try:
+                key = win.get_wch()
+            except curses.error:
+                continue
+            if editing:
+                if key == '\x1b':
+                    editing = False
+                elif key in ('\n', '\r', curses.KEY_ENTER):
+                    try:
+                        parts = text.strip().split()
+                        if not 1 <= len(parts) <= 2:
+                            raise Error('Enter a shift ID or URL, optionally followed by a role ID.')
+                        shift = parse_added_shift(parts[0], args.url)
+                        role = int(parts[1]) if len(parts) == 2 else args.angel_type
+                        if role is not None and role <= 0:
+                            raise Error('Role ID must be positive.')
+                        if any(j.shift == shift for j in jobs):
+                            raise Error('This shift is already in the list.')
+                        jobs.append(ShiftJob(shift, role))
+                        save_jobs(args.state_file, args.url, jobs)
+                        selected = len(jobs) - 1
+                        editing, text, message = False, '', 'Shift added.'
+                    except (Error, ValueError) as exc:
+                        message = str(exc)
+                        editing = False
+                elif key in ('\b', '\x7f', curses.KEY_BACKSPACE):
+                    text = text[:-1]
+                elif isinstance(key, str) and key.isprintable():
+                    text += key
+            elif key in ('q', 'Q'):
+                return 0
+            elif key in ('d', 'D') and jobs:
+                job = jobs.pop(selected)
+                if job is busy:
+                    removed.set()
+                save_jobs(args.state_file, args.url, jobs)
+                message = f'Shift {job.shift} removed locally. No booking cancelled.'
+                selected = min(selected, max(0, len(jobs) - 1))
+            elif key in ('r', 'R') and jobs and jobs[selected].failed:
+                jobs[selected].failed = False
+                jobs[selected].next_at = 0
+                jobs[selected].status = 'Queued'
+                save_jobs(args.state_file, args.url, jobs)
+            elif key in ('a', 'A'):
+                editing, text = True, ''
+            elif key == curses.KEY_DOWN:
+                selected = min(selected + 1, len(jobs) - 1)
+            elif key == curses.KEY_UP:
+                selected = max(0, selected - 1)
+    try:
+        return curses.wrapper(screen)
+    finally:
+        for token in tokens:
+            token.set()
+        requests.put(None)
 
 
 def main():
-    p = argparse.ArgumentParser(description='Wartet auf eine Engelsystem-Schicht und meldet dich an.')
-    target = p.add_mutually_exclusive_group(required=True)
+    p = argparse.ArgumentParser(description='Verwaltet und bucht Engelsystem-Schichten in einer dauerhaften TUI.')
+    target = p.add_mutually_exclusive_group()
     target.add_argument('--shift', type=int)
     target.add_argument('--shift-url', help='Vollständige URL der Schichtseite; bestimmt Instanz und Schicht-ID')
+    p.add_argument('--state-file', default='shifts.json', help='Lokale TUI-Schichtliste (Standard: shifts.json)')
+    p.add_argument('--once', action='store_true', help='Eine Schicht buchen und danach beenden (ohne TUI)')
     p.add_argument('--url', default=os.environ.get('ANGEL_URL', 'https://engel.events.ccc.de/'), help='Instanz-URL (oder ANGEL_URL; Standard: https://engel.events.ccc.de/)')
     p.add_argument('--user', default=os.environ.get('ANGEL_USER'))
     p.add_argument('--cookies', default='cookies', help='Cookie-Datei zum Laden und Speichern (Standard: cookies)')
@@ -272,7 +569,9 @@ def main():
         p.error('--url bzw. ANGEL_URL muss eine HTTPS-URL sein')
     if urlsplit(args.url).username or urlsplit(args.url).password or urlsplit(args.url).query or urlsplit(args.url).fragment:
         p.error('URL darf keine Zugangsdaten, Query oder Fragment enthalten')
-    if args.shift <= 0 or (args.angel_type is not None and args.angel_type <= 0):
+    if args.once and args.shift is None:
+        p.error('--once benötigt --shift oder --shift-url')
+    if (args.shift is not None and args.shift <= 0) or (args.angel_type is not None and args.angel_type <= 0):
         p.error('IDs müssen positiv sein')
     try:
         ZoneInfo(args.timezone)
@@ -280,7 +579,7 @@ def main():
     except KeyboardInterrupt:
         print('\nAbgebrochen.', file=sys.stderr)
         return 130
-    except (Error, OSError, ValueError, KeyError) as exc:
+    except (Error, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f'Fehler: {exc}', file=sys.stderr)
         return 1
 
