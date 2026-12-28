@@ -452,6 +452,18 @@ def save_jobs(path, base, jobs):
             os.unlink(temporary)
 
 
+SORT_COLUMNS = ('Shift', 'Name', 'Shift time', 'Status', 'Next attempt')
+
+
+def sort_jobs(jobs, column):
+    def key(job):
+        value = (job.shift, job.name.casefold() or None, job.starts_at,
+                 job.status.casefold(),
+                 job.next_at if not job.booked and not job.failed and job.next_at else None)[column]
+        return (value is None, value, job.shift)
+    return sorted(jobs, key=key)
+
+
 def run_tui(client, args):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise Error('The TUI requires a terminal. Use --once for a single shift.')
@@ -490,6 +502,8 @@ def run_tui(client, args):
         win.timeout(100)
         busy = None
         selected = 0
+        sort_column = 2
+        jobs[:] = sort_jobs(jobs, sort_column)
         removed = None
         editing = False
         text = ''
@@ -502,6 +516,7 @@ def run_tui(client, args):
                 except curses.error:
                     pass
         while True:
+            selected_shift = jobs[selected].shift if jobs else None
             try:
                 completed, finished_token = results.get_nowait()
             except queue.Empty:
@@ -524,11 +539,13 @@ def run_tui(client, args):
                         tokens[:] = [removed]
                         requests.put((replace(job), removed))
                         break
+            jobs[:] = sort_jobs(jobs, sort_column)
+            selected = next((i for i, job in enumerate(jobs) if job.shift == selected_shift), 0)
             win.erase()
             height, width = win.getmaxyx()
-            put(0, 'Angel Booker | a: add | d: remove | r: retry error | arrows: select | q: quit')
+            put(0, 'Angel Booker | a: add | d: remove | r: retry error | arrows: select | < >: sort column | q: quit')
             put(1, args.url)
-            shift_width = min(12, max(5, max((len(str(j.shift)) for j in jobs), default=0)))
+            shift_width = min(12, max(7, max((len(str(j.shift)) for j in jobs), default=0)))
             next_width = 25 if width >= 110 else 14
             time_width = 25
             remaining = max(20, width - shift_width - time_width - next_width - 15)
@@ -538,7 +555,9 @@ def run_tui(client, args):
                 cells = ((shift, shift_width), (name, name_width), (shift_time, time_width),
                          (status, status_width), (next_attempt, next_width))
                 return marker + ' ' + ' | '.join(str(value)[:size].ljust(size) for value, size in cells)
-            put(3, table_row(' ', 'Shift', 'Name', 'Shift time', 'Status', 'Next attempt'))
+            headers = [label + (' ↑' if i == sort_column else '')
+                       for i, label in enumerate(SORT_COLUMNS)]
+            put(3, table_row(' ', *headers))
             put(4, '--' + '-+-'.join('-' * size for size in
                                   (shift_width, name_width, time_width, status_width, next_width)))
             visible = max(0, height - 8)
@@ -609,6 +628,8 @@ def run_tui(client, args):
                 save_jobs(args.state_file, args.url, jobs)
             elif key in ('a', 'A'):
                 editing, text = True, ''
+            elif key in ('<', '>'):
+                sort_column = (sort_column + (1 if key == '>' else -1)) % len(SORT_COLUMNS)
             elif key == curses.KEY_DOWN:
                 selected = min(selected + 1, len(jobs) - 1)
             elif key == curses.KEY_UP:

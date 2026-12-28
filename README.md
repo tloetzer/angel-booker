@@ -10,6 +10,9 @@ Python 3.9 oder neuer, keine zusätzlichen Pakete.
 Mit `a` eine Schicht per ID oder vollständiger Schicht-URL hinzufügen; optional
 hinter einem Leerzeichen die Engeltyp-ID angeben (z. B. `4711 7`). URLs müssen
 zur gleichen Instanz gehören. Mit den Pfeiltasten eine Schicht auswählen.
+Standardmäßig ist die Tabelle nach Schichtzeit aufsteigend sortiert; fehlende Werte
+stehen am Ende. Mit `<` und `>` die Sortierspalte wechseln. Ein `↑` markiert die
+aktive Spalte. Die Auswahl bleibt dabei auf derselben Schicht.
 Die Tabelle zeigt Name, Start- und Endzeit der Schicht (in der Instanz-Zeitzone),
 Status und nächsten Versuch. Name und Zeiten werden von der Schichtseite geladen
 und lokal gespeichert; bis zum Laden steht dort `-`. Auch nach erfolgreichen Buchungen läuft die TUI weiter.

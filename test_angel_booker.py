@@ -260,6 +260,16 @@ class Tests(unittest.TestCase):
             active.page('signup', {'submit': '1'})
         client.page.assert_not_called()
 
+    def test_sort_jobs_by_each_column_with_missing_values_last(self):
+        jobs = [s.ShiftJob(3, name='alpha', starts_at=200, status='Waiting', next_at=300),
+                s.ShiftJob(1, name='Beta', starts_at=100, status='Booked', booked=True),
+                s.ShiftJob(2, status='Error', failed=True, next_at=100)]
+        for column, expected in enumerate(([1, 2, 3], [3, 1, 2], [1, 3, 2],
+                                           [1, 2, 3], [3, 1, 2])):
+            with self.subTest(column=column):
+                self.assertEqual([job.shift for job in s.sort_jobs(jobs, column)], expected)
+        self.assertEqual([job.shift for job in jobs], [3, 1, 2])
+
     def test_tui_add_remove_and_restore_without_cancelling_bookings(self):
         import tempfile
         from pathlib import Path
@@ -281,7 +291,8 @@ class Tests(unittest.TestCase):
                     s.ShiftJob(2, status='Waiting', next_at=2_000_000_000, details_loaded=True)]
             s.save_jobs(path, BASE, jobs)
             args = argparse.Namespace(shift=None, angel_type=None, state_file=path, url=BASE, timezone='Europe/Berlin')
-            window = Window(['d', 'd', 'a', '4', '2', ' ', '7', '\n', 'q'])
+            window = Window(['>', '>', '>', '>', '>', '<', '>',
+                             'd', 'd', 'a', '4', '2', ' ', '7', '\n', 'q'])
             # Keep newly added work queued, so removal itself must issue no requests.
             with patch.object(s.sys.stdin, 'isatty', return_value=True), \
                     patch.object(s.sys.stdout, 'isatty', return_value=True), \
@@ -298,6 +309,8 @@ class Tests(unittest.TestCase):
                                 for line in window.lines))
             self.assertTrue(any('Name' in line and 'Shift time' in line for line in window.lines))
             self.assertTrue(any('Waiting' in line for line in window.lines))
+            for label in s.SORT_COLUMNS:
+                self.assertTrue(any(label + ' ↑' in line for line in window.lines))
 
     def test_shift_name_and_times_from_web_header(self):
         args = argparse.Namespace(timezone='Europe/Berlin')
