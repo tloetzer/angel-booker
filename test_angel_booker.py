@@ -14,6 +14,69 @@ def page(html, path='shifts?action=view&shift_id=4711'):
 
 
 class Tests(unittest.TestCase):
+    def test_log_rotation_keeps_one_backup(self):
+        import logging
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'booker.log'
+            s.configure_logging(path)
+            handler = s.logger.handlers[0]
+            try:
+                self.assertIsInstance(handler, logging.handlers.RotatingFileHandler)
+                self.assertEqual(handler.backupCount, 1)
+                self.assertEqual(handler.maxBytes, 5 * 1024 * 1024 // 2)
+                handler.maxBytes = 150
+                for number in range(20):
+                    s.logger.info('entry %02d', number)
+                backup = Path(str(path) + '.1')
+                self.assertTrue(backup.exists())
+                self.assertFalse(Path(str(path) + '.2').exists())
+                self.assertIn('entry 19', path.read_text())
+                self.assertNotIn('entry 00', path.read_text() + backup.read_text())
+                for file in (path, backup):
+                    self.assertLessEqual(file.stat().st_size, 150)
+            finally:
+                s.logger.removeHandler(handler)
+                handler.close()
+
+    def test_booking_logs_attempt_result_and_submission_without_secrets(self):
+        from unittest.mock import Mock
+        client = Mock()
+        client.authenticated.side_effect = [
+            page(''),
+            page('<a href="/shift-entries?action=create&amp;shift_id=4711&amp;angeltype_id=7">Signup</a>'),
+            page('<form method="post"><input name="_token" value="secret-token">'
+                 '<textarea name="comment"></textarea><button name="submit">Save</button></form>'),
+            page('<a href="/shifts/4711">Own</a>'),
+        ]
+        client.page.return_value = page('private response body')
+        args = argparse.Namespace(api_key=None, timezone='Europe/Berlin')
+        with self.assertLogs(s.logger, level='INFO') as logs:
+            job = s.ShiftJob(4711)
+            s.log_added(job)
+            s.attempt(client, args, job)
+        content = '\n'.join(logs.output)
+        for expected in ('Shift added', 'Booking attempt started', 'Submitting signup form',
+                         'Booking verified', 'Booking attempt result', 'booked=True', 'shift=4711'):
+            self.assertIn(expected, content)
+        self.assertNotIn('secret-token', content)
+        self.assertNotIn('private response body', content)
+
+    def test_booking_logs_retry_and_terminal_failure(self):
+        from unittest.mock import Mock
+        args = argparse.Namespace(api_key=None, timezone='Europe/Berlin')
+        client = Mock()
+        client.authenticated.return_value = page('Occupied')
+        with self.assertLogs(s.logger, level='INFO') as logs:
+            s.attempt(client, args, s.ShiftJob(4711))
+        self.assertIn('no matching signup link', '\n'.join(logs.output))
+        self.assertIn('next_at=', '\n'.join(logs.output))
+        client.authenticated.side_effect = s.AuthenticationError('Session expired')
+        with self.assertLogs(s.logger, level='INFO') as logs, self.assertRaises(s.AuthenticationError):
+            s.attempt(client, args, s.ShiftJob(4711))
+        self.assertIn('Booking attempt failed shift=4711 error=Session expired', '\n'.join(logs.output))
+
     def test_interrupted_login_prompts_again_despite_saved_cookies(self):
         from unittest.mock import Mock
         client = s.Client.__new__(s.Client)

@@ -73,6 +73,23 @@ verwenden: `./angel-booker --shift 4711 --cookies /pfad/cookies.txt`.
 Mit `--cookies` lässt sich ein anderer Dateipfad zum Laden und Speichern angeben.
 Die Datei enthält Zugangsdaten: privat halten und nicht committen.
 
+## Logdatei
+
+Das Tool schreibt mit Zeitstempel und Zeitzone in `angel-booker.log`.
+Mit `--log-file /pfad/booker.log` lässt sich der Pfad ändern.
+Die Logrotation verwendet `RotatingFileHandler` mit einer Sicherungsdatei
+(`angel-booker.log.1`) und 2,5 MiB pro Datei, insgesamt also etwa 5 MiB.
+Bei der nächsten Rotation wird die ältere Sicherung gelöscht. Einzelne übergroße
+Logeinträge können das Größenlimit überschreiten.
+Neue Logdateien verwenden die Standard-Dateirechte des Systems.
+
+Protokolliert werden hinzugefügte und wiederhergestellte Schichten, jeder
+Buchungsversuch mit Schicht- und Engeltyp-ID, Formularübermittlung,
+Buchungsbestätigung, Fehler sowie Status und Zeitpunkt des nächsten Versuchs.
+Auch lokale Entfernung und manuell angestoßene Wiederholungen sind sichtbar.
+Passwörter, Cookies, API-Schlüssel, Formularinhalte und HTML-Antworten werden
+nicht protokolliert.
+
 ## Warteverhalten
 
 - Zeigt die Schichtseite einen Freischaltzeitpunkt, wartet das Tool bis dahin,

@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, replace
 import getpass
 import http.cookiejar
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import sys
@@ -18,6 +20,32 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
+
+
+logger = logging.getLogger('angel_booker')
+logger.addHandler(logging.NullHandler())
+logger.propagate = False
+
+
+def configure_logging(path):
+    """Append timestamped logs without disturbing the curses display."""
+    handler = RotatingFileHandler(
+        path, maxBytes=5 * 1024 * 1024 // 2, backupCount=1, encoding='utf-8')
+    handler.setFormatter(logging.Formatter(
+        '%(asctime)s %(levelname)s %(message)s', datefmt='%Y-%m-%dT%H:%M:%S%z'))
+    for old in logger.handlers[:]:
+        logger.removeHandler(old)
+        old.close()
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
+
+def log_added(job):
+    logger.info('Shift added shift=%s angel_type=%s', job.shift, job.angel_type)
+
+
+def log_time(timestamp):
+    return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec='seconds') if timestamp else '-'
 
 
 class Error(Exception):
@@ -299,6 +327,26 @@ def fetch_shift_details(client, args, job):
 
 
 def attempt(client, args, job):
+    logger.info('Booking attempt started shift=%s angel_type=%s', job.shift, job.angel_type)
+    started = time.monotonic()
+    try:
+        _attempt(client, args, job)
+    except Removed:
+        logger.info('Booking attempt stopped shift=%s reason=removed', job.shift)
+        raise
+    except Exception as exc:
+        # Never dump request objects, form fields, cookies or response bodies.
+        detail = str(exc) if isinstance(exc, Error) else type(exc).__name__
+        logger.error('Booking attempt failed shift=%s error=%s elapsed_seconds=%.3f',
+                     job.shift, detail, time.monotonic() - started)
+        raise
+    else:
+        logger.info('Booking attempt result shift=%s status=%s booked=%s next_at=%s elapsed_seconds=%.3f',
+                    job.shift, job.status, job.booked, log_time(job.next_at) if not job.booked else '-',
+                    time.monotonic() - started)
+
+
+def _attempt(client, args, job):
     """Perform one attempt; waiting is handled by the scheduler."""
     delay = 5 if job.release_retry_pending else 60
     job.release_retry_pending = False
@@ -308,9 +356,12 @@ def attempt(client, args, job):
             if args.api_key:
                 try:
                     job.release = api_release(client, args.api_key, job.shift)
-                except (HTTPError, URLError, ValueError, KeyError):
+                except (HTTPError, URLError, ValueError, KeyError) as exc:
+                    logger.info('API release lookup unavailable shift=%s error=%s; using web notice',
+                                job.shift, type(exc).__name__)
                     pass  # The web notice remains authoritative.
         if is_own_shift(client.authenticated('users?action=view'), job.shift):
+            logger.info('Booking verified in own shifts shift=%s', job.shift)
             job.status = 'Booked'
             job.booked = True
             return
@@ -327,7 +378,10 @@ def attempt(client, args, job):
         if len(links) > 1:
             ids = [parse_qs(urlsplit(link).query)['angeltype_id'][0] for link in links]
             raise Error('Mehrere Engeltypen verfügbar: ' + ', '.join(ids) + '. Bitte --angel-type angeben.')
+        logger.info('Signup options shift=%s matching_links=%s', job.shift, len(links))
         if links:
+            role = parse_qs(urlsplit(links[0]).query)['angeltype_id'][0]
+            logger.info('Opening signup confirmation shift=%s angel_type=%s', job.shift, role)
             confirmation = client.authenticated(links[0])
             forms = [f for f in confirmation.forms if 'comment' in f['fields'] and 'submit' in f['fields']]
             if forms:
@@ -337,13 +391,19 @@ def attempt(client, args, job):
                 # Do not submit privileged forms that can register another user.
                 if 'user_id' in form['fields'] or 'angeltype_id' in form['fields']:
                     raise Error('Privilegiertes Anmeldeformular wird nicht unterstützt.')
-                client.page(form['url'], dict(form['fields'], submit='1', comment=''))
+                logger.info('Submitting signup form shift=%s angel_type=%s', job.shift, role)
+                response = client.page(form['url'], dict(form['fields'], submit='1', comment=''))
+                logger.info('Signup response received shift=%s login_required=%s; verifying own shifts',
+                            job.shift, response.login)
             elif any('user_id' in f['fields'] for f in confirmation.forms):
                 raise Error('Privilegiertes Anmeldeformular wird nicht unterstützt.')
         if is_own_shift(client.authenticated('users?action=view'), job.shift):
+            logger.info('Booking verified in own shifts shift=%s', job.shift)
             job.status = 'Booked'
             job.booked = True
             return
+        logger.info('Booking unconfirmed shift=%s reason=%s', job.shift,
+                    'not present in own shifts after signup' if links else 'no matching signup link')
         job.status = 'Retrying full/unavailable shift at'
     except HTTPError as exc:
         if exc.code not in (429, 500, 502, 503, 504):
@@ -355,7 +415,8 @@ def attempt(client, args, job):
         except ValueError:
             pass
         job.status = f'Retrying HTTP {exc.code} at'
-    except (URLError, TimeoutError, ConnectionError):
+    except (URLError, TimeoutError, ConnectionError) as exc:
+        logger.warning('Booking network error shift=%s error=%s', job.shift, type(exc).__name__)
         job.status = 'Retrying network error at'
     job.next_at = time.time() + delay
 
@@ -365,6 +426,7 @@ def run(args):
     if not getattr(args, 'once', True):
         return run_tui(client, args)
     job = ShiftJob(args.shift, args.angel_type)
+    log_added(job)
     while not job.booked:
         attempt(client, args, job)
         if not job.booked:
@@ -468,8 +530,12 @@ def run_tui(client, args):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise Error('The TUI requires a terminal. Use --once for a single shift.')
     jobs = load_jobs(args.state_file, args.url)
+    for job in jobs:
+        logger.info('Shift restored shift=%s angel_type=%s status=%s next_at=%s',
+                    job.shift, job.angel_type, job.status, log_time(job.next_at))
     if args.shift and not any(job.shift == args.shift for job in jobs):
         jobs.append(ShiftJob(args.shift, args.angel_type))
+        log_added(jobs[-1])
     save_jobs(args.state_file, args.url, jobs)
     requests, results = queue.Queue(), queue.Queue()
     tokens = []
@@ -603,6 +669,7 @@ def run_tui(client, args):
                             raise Error('This shift is already in the list.')
                         jobs.append(ShiftJob(shift, role))
                         save_jobs(args.state_file, args.url, jobs)
+                        log_added(jobs[-1])
                         selected = len(jobs) - 1
                         editing, text, message = False, '', 'Shift added.'
                     except (Error, ValueError) as exc:
@@ -616,12 +683,14 @@ def run_tui(client, args):
                 return 0
             elif key in ('d', 'D') and jobs:
                 job = jobs.pop(selected)
+                logger.info('Shift removed locally shift=%s', job.shift)
                 if job is busy:
                     removed.set()
                 save_jobs(args.state_file, args.url, jobs)
                 message = f'Shift {job.shift} removed locally. No booking cancelled.'
                 selected = min(selected, max(0, len(jobs) - 1))
             elif key in ('r', 'R') and jobs and jobs[selected].failed:
+                logger.info('Manual retry queued shift=%s', jobs[selected].shift)
                 jobs[selected].failed = False
                 jobs[selected].next_at = 0
                 jobs[selected].status = 'Queued'
@@ -648,6 +717,7 @@ def main():
     target.add_argument('--shift', type=int)
     target.add_argument('--shift-url', help='Vollständige URL der Schichtseite; bestimmt Instanz und Schicht-ID')
     p.add_argument('--state-file', default='shifts.json', help='Lokale TUI-Schichtliste (Standard: shifts.json)')
+    p.add_argument('--log-file', default='angel-booker.log', help='Logdatei (Standard: angel-booker.log)')
     p.add_argument('--once', action='store_true', help='Eine Schicht buchen und danach beenden (ohne TUI)')
     p.add_argument('--url', default=os.environ.get('ANGEL_URL', 'https://engel.events.ccc.de/'), help='Instanz-URL (oder ANGEL_URL; Standard: https://engel.events.ccc.de/)')
     p.add_argument('--user', default=os.environ.get('ANGEL_USER'))
@@ -678,8 +748,13 @@ def main():
         p.error('IDs müssen positiv sein')
     try:
         ZoneInfo(args.timezone)
-        return run(args)
+        configure_logging(args.log_file)
+        logger.info('Booker started instance=%s mode=%s', args.url, 'once' if args.once else 'tui')
+        result = run(args)
+        logger.info('Booker stopped exit_code=%s', result)
+        return result
     except KeyboardInterrupt:
+        logger.info('Booker interrupted')
         print('\nAbgebrochen.', file=sys.stderr)
         return 130
     except (Error, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

@@ -5,3 +5,6 @@ __pycache__/
 
 /cookies
 shifts.json
+
+*.log
+*.log.1
