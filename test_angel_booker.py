@@ -231,7 +231,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(s.run(args), 0)
         self.assertEqual(events[0], datetime(2026, 12, 28, 10, 30, tzinfo=ZoneInfo('Europe/Berlin')).timestamp())
         self.assertEqual(events[1], 105)
-        self.assertEqual(events[2], 160)
+        self.assertEqual(events[2], 400)
         self.assertEqual(events[3]['_token'], 'secret')
 
     def test_shift_url_cli(self):

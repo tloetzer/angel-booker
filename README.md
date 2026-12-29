@@ -105,10 +105,10 @@ nicht protokolliert.
   Ein dort angezeigter Zeitpunkt hat Vorrang.
 - Schlägt die Buchung unmittelbar nach dem Warten auf die Freischaltung fehl,
   versucht das Tool es nach 5 Sekunden noch einmal. Danach prüft es bei belegter
-  oder anderweitig nicht buchbarer Schicht alle 60 Sekunden erneut. Ein Rennen um den letzten Platz
+  oder anderweitig nicht buchbarer Schicht alle 5 Minuten erneut. Ein Rennen um den letzten Platz
   wird ebenfalls durch erneute Prüfung behandelt.
 - Die Website liefert den Zeitpunkt nur minutengenau. Unbekannte Sprachen oder
-  Datumsformate führen zu Prüfungen alle 60 Sekunden.
+  Datumsformate führen zu Prüfungen alle 5 Minuten.
 - Für die Web-Zeit gilt standardmäßig `Europe/Berlin`; andere Event-Zeitzonen
   mit `--timezone` einstellen. API-Zeitangaben enthalten ihre Zeitzone.
 - Das Tool verwendet ausschließlich angebotene Anmeldelinks und das reguläre
@@ -120,7 +120,7 @@ nicht protokolliert.
 - Strg+C beendet mit Status 130; `q` beendet die TUI mit 0. Im Modus `--once` beenden Fehler mit 1 und bestätigte Anmeldung mit 0.
 
 Eine abgelaufene Sitzung wird in der TUI als Fehler angezeigt; im Modus `--once` beendet sie den Lauf. Netzwerkfehler im Polling werden nach
-60 Sekunden erneut geprüft (direkt nach der erwarteten Freischaltung einmal nach
+5 Minuten erneut geprüft (direkt nach der erwarteten Freischaltung einmal nach
 5 Sekunden); bei HTTP 429 wird ein numerisches `Retry-After`
 berücksichtigt. Vor einem erneuten Buchungsversuch wird geprüft, ob der vorherige
 bereits erfolgreich war. Anmeldung und API-Abfrage haben jeweils 30 Sekunden

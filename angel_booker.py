@@ -348,7 +348,7 @@ def attempt(client, args, job):
 
 def _attempt(client, args, job):
     """Perform one attempt; waiting is handled by the scheduler."""
-    delay = 5 if job.release_retry_pending else 60
+    delay = 5 if job.release_retry_pending else 300
     job.release_retry_pending = False
     try:
         if not job.initialized:
